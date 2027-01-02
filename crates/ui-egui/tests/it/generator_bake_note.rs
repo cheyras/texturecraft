@@ -1,5 +1,7 @@
 //! The generator's note when a mesh map it reads is not baked or out of date, and its Bake button
 
+use std::sync::mpsc::RecvTimeoutError;
+
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
@@ -36,8 +38,28 @@ fn harness_with(generator: &str) -> Harness<'static, TextureCraftApp> {
     harness
 }
 
-/// Run frames until the bake ends, then a few more for its result to show
+/// Longest wait for a bake's worker to finish its maps. The worker runs on a pool that the other tests of this binary
+/// share, so its time is set by how busy the machine is, not by how many frames pass.
+const BAKE_WORKER_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Run until the bake ends, then a few more frames for its result to show. The wait for the worker is on its map
+/// channel, as `close_unsaved` waits on its bake; each map is filed as `poll_bake` files it, and the channel closing
+/// means the worker is done. Frames then only carry the finished result back to the app.
 fn run_to_the_end(harness: &mut Harness<'static, TextureCraftApp>) {
+    // The bake's worker starts on a frame of its own
+    super::step_until(harness, "the bake's worker", |app| app.bake.as_ref().is_none_or(|job| job.current.is_some()));
+    if let Some(running) = harness.state_mut().bake.as_mut().and_then(|job| job.current.as_mut()) {
+        loop {
+            match running.maps.recv_timeout(BAKE_WORKER_WAIT) {
+                Ok(map) => {
+                    running.finished.resolution = map.resolution;
+                    running.finished.maps.insert(map.map, map.data);
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!("the bake worker did not finish within {BAKE_WORKER_WAIT:?}"),
+            }
+        }
+    }
     super::step_until(harness, "the end of the bake", |app| app.bake.is_none());
     harness.run_steps(super::SETTLE_FRAMES);
 }
